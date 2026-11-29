@@ -33,6 +33,7 @@ Paste your script, hit play, and start speaking. When you're done, the overlay c
 Adds Korean/English mixed-language tracking (phonetic alignment across 한/영), rehearsal mode with WPM and skip/misread reports, and `.textreamx` files that bundle a script with its slides.
 
 ```bash
+brew trust sihooleebd/tap
 brew install --cask sihooleebd/tap/textream
 ```
 
