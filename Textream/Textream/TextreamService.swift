@@ -99,8 +99,10 @@ class TextreamService: NSObject, ObservableObject {
         let text = pages[index].trimmingCharacters(in: .whitespacesAndNewlines)
         guard !text.isEmpty else { return }
 
-        // Mute mic before switching page content
-        let wasListening = overlayController.speechRecognizer.isListening
+        // Mute mic before switching page content, unless the recognizer can
+        // switch pages while it keeps listening.
+        let switchesInPlace = overlayController.speechRecognizer.canSwitchPagesInPlace
+        let wasListening = overlayController.speechRecognizer.isListening && !switchesInPlace
         if wasListening {
             overlayController.speechRecognizer.stop()
         }
@@ -162,8 +164,9 @@ class TextreamService: NSObject, ObservableObject {
     }
 
     func hideMainWindow() {
+        // Only the editor hides: the Slides window must stay up on the projector.
         DispatchQueue.main.async {
-            for window in NSApp.windows where !(window is NSPanel) {
+            for window in NSApp.windows where window.isEditorWindow {
                 window.makeFirstResponder(nil)
                 window.orderOut(nil)
             }
@@ -196,8 +199,24 @@ class TextreamService: NSObject, ObservableObject {
         )
     }
 
+    /// A .textreamx file: the script plus the slide deck, in one JSON file
+    /// (the PDF is embedded). Plain .textream files hold only the pages.
+    struct ScriptWithSlides: Codable {
+        struct Slides: Codable {
+            var name: String
+            var pdf: Data
+        }
+        var version = 1
+        var pages: [String]
+        var slides: Slides?
+    }
+
+    static let scriptWithSlidesExtension = "textreamx"
+
     func saveFile() {
-        if let url = currentFileURL {
+        // With slides loaded, a plain .textream can't hold them: offer .textreamx.
+        if let url = currentFileURL,
+           !(url.pathExtension.lowercased() == "textream" && SlideDeck.shared.document != nil) {
             saveToURL(url)
         } else {
             saveFileAs()
@@ -206,8 +225,17 @@ class TextreamService: NSObject, ObservableObject {
 
     func saveFileAs() {
         let panel = NSSavePanel()
-        panel.allowedContentTypes = [.init(filenameExtension: "textream")!]
-        panel.nameFieldStringValue = "Untitled.textream"
+        let withSlides = SlideDeck.shared.document != nil
+        let preferred = withSlides ? Self.scriptWithSlidesExtension : "textream"
+        panel.allowedContentTypes = [
+            .init(filenameExtension: preferred)!,
+            .init(filenameExtension: withSlides ? "textream" : Self.scriptWithSlidesExtension)!,
+        ]
+        let baseName = currentFileURL?.deletingPathExtension().lastPathComponent ?? "Untitled"
+        panel.nameFieldStringValue = "\(baseName).\(preferred)"
+        if withSlides {
+            panel.message = "Save as .textreamx to keep your slides with the script."
+        }
         panel.canCreateDirectories = true
         panel.directoryURL = currentFileURL?.deletingLastPathComponent()
             ?? lastDocumentDirectoryURL
@@ -220,7 +248,16 @@ class TextreamService: NSObject, ObservableObject {
 
     private func saveToURL(_ url: URL) {
         do {
-            let data = try JSONEncoder().encode(pages)
+            let data: Data
+            if url.pathExtension.lowercased() == Self.scriptWithSlidesExtension {
+                let deck = SlideDeck.shared
+                data = try JSONEncoder().encode(ScriptWithSlides(
+                    pages: pages,
+                    slides: deck.pdfData.map { ScriptWithSlides.Slides(name: deck.name, pdf: $0) }
+                ))
+            } else {
+                data = try JSONEncoder().encode(pages)
+            }
             try data.write(to: url, options: .atomic)
             currentFileURL = url
             savedPages = pages
@@ -244,6 +281,7 @@ class TextreamService: NSObject, ObservableObject {
         let panel = NSOpenPanel()
         panel.allowedContentTypes = [
             .init(filenameExtension: "textream")!,
+            .init(filenameExtension: Self.scriptWithSlidesExtension)!,
             .init(filenameExtension: "key")!,
             .init(filenameExtension: "pptx")!,
         ]
@@ -320,7 +358,16 @@ class TextreamService: NSObject, ObservableObject {
     func openFileAtURL(_ url: URL) {
         do {
             let data = try Data(contentsOf: url)
-            let loadedPages = try JSONDecoder().decode([String].self, from: data)
+            let loadedPages: [String]
+            if url.pathExtension.lowercased() == Self.scriptWithSlidesExtension {
+                let file = try JSONDecoder().decode(ScriptWithSlides.self, from: data)
+                loadedPages = file.pages
+                if let slides = file.slides, SlideDeck.shared.load(data: slides.pdf, name: slides.name) {
+                    SlidesWindow.show(activate: false)
+                }
+            } else {
+                loadedPages = try JSONDecoder().decode([String].self, from: data)
+            }
             guard !loadedPages.isEmpty else { return }
             pages = loadedPages
             savedPages = loadedPages
@@ -504,5 +551,12 @@ class TextreamService: NSObject, ObservableObject {
                 readText(textParam)
             }
         }
+    }
+}
+
+extension NSWindow {
+    /// The editor window — not an overlay panel, Slides or Rehearsals.
+    var isEditorWindow: Bool {
+        !(self is NSPanel) && !["slides", "rehearsals"].contains(identifier?.rawValue ?? "")
     }
 }

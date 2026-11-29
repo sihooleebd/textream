@@ -75,44 +75,4 @@ enum SpeechTextAlignment {
 
         return current
     }
-
-    /// Combine the character-level and word-level match results into a single
-    /// forward offset. When they roughly agree, average them. When they
-    /// disagree, prefer the further match: the word-level scan advances
-    /// in-order and monotonically, so trusting it lets fast reading catch up
-    /// instead of being dragged back by the brittle character scan that
-    /// desyncs over long spans. `shouldCommit` still gates single-strategy
-    /// (one result is zero) jumps behind confirmation.
-    static func bestOffset(
-        characterResult: Int,
-        wordResult: Int,
-        agreementTolerance: Int = 20
-    ) -> Int {
-        if abs(characterResult - wordResult) <= agreementTolerance {
-            return (characterResult + wordResult) / 2
-        }
-        return max(characterResult, wordResult)
-    }
-
-    static func shouldCommit(
-        characterResult: Int,
-        wordResult: Int,
-        current: Int,
-        rawCandidate: Int,
-        candidate: Int,
-        confirmed: Bool
-    ) -> Bool {
-        // When both the character and word strategies independently found
-        // forward progress, trust the (conservative) match even if they land
-        // at different offsets. A false positive would require both strategies
-        // to hallucinate the same advance, which is unlikely — so this keeps
-        // multi-word phrases (e.g. "following your voice") responsive without
-        // waiting for a streaming partial to repeat the same position.
-        let bothProgressed = min(characterResult, wordResult) > 0
-        // A single strategy matching forward is riskier, so it still needs
-        // either a small step or confirmation from repeated results.
-        let skippedAnnotation = candidate > rawCandidate
-        let smallStep = candidate - current <= 15
-        return bothProgressed || skippedAnnotation || confirmed || smallStep
-    }
 }

@@ -863,8 +863,9 @@ struct NotchOverlayView: View {
         .animation(.easeInOut(duration: 0.5), value: isDone)
         .onChange(of: isDone) { _, done in
             if done {
-                // In word tracking mode, stop listening when page is done
-                if listeningMode == .wordTracking {
+                // In word tracking mode, stop listening on the last page; with
+                // more pages, keep listening so the next one starts instantly.
+                if listeningMode == .wordTracking && !hasNextPage {
                     speechRecognizer.stop()
                 }
                 if !hasNextPage {
@@ -877,6 +878,9 @@ struct NotchOverlayView: View {
                             speechRecognizer.shouldDismiss = true
                         }
                     }
+                } else if listeningMode == .wordTracking {
+                    // Your voice reached the end of the page: turn it.
+                    speechRecognizer.shouldAdvancePage = true
                 } else if NotchSettings.shared.autoNextPage {
                     startCountdown()
                 }
@@ -1398,7 +1402,7 @@ struct FloatingOverlayView: View {
         .animation(.easeInOut(duration: 0.5), value: isDone)
         .onChange(of: isDone) { _, done in
             if done {
-                if listeningMode == .wordTracking {
+                if listeningMode == .wordTracking && !hasNextPage {
                     speechRecognizer.stop()
                 }
                 if !hasNextPage {
@@ -1407,6 +1411,8 @@ struct FloatingOverlayView: View {
                             speechRecognizer.shouldDismiss = true
                         }
                     }
+                } else if listeningMode == .wordTracking {
+                    speechRecognizer.shouldAdvancePage = true
                 } else if followingCursor || NotchSettings.shared.autoNextPage {
                     startCountdown()
                 }

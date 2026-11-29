@@ -784,6 +784,24 @@ struct SettingsView: View {
                     }
                     .labelsHidden()
                 }
+
+                VStack(alignment: .leading, spacing: 6) {
+                    Text("Also Listen For")
+                        .font(.system(size: 13, weight: .medium))
+                    Picker("", selection: $settings.secondarySpeechLocale) {
+                        Text("Automatic (from script)").tag("auto")
+                        Text("Nothing").tag("")
+                        Divider()
+                        ForEach(SFSpeechRecognizer.supportedLocales().sorted(by: { $0.identifier < $1.identifier }), id: \.identifier) { locale in
+                            Text(Locale.current.localizedString(forIdentifier: locale.identifier) ?? locale.identifier)
+                                .tag(locale.identifier)
+                        }
+                    }
+                    .labelsHidden()
+                    Text("Follows scripts that mix languages, like Korean with English terms. Runs on-device on macOS 26 or later.")
+                        .font(.system(size: 11))
+                        .foregroundStyle(.secondary)
+                }
             }
 
             if settings.listeningMode != .classic {
@@ -1098,7 +1116,7 @@ struct SettingsView: View {
                     VStack(alignment: .leading, spacing: 2) {
                         Text("Auto Next Page")
                             .font(.system(size: 13, weight: .medium))
-                        Text("Automatically advance to the next page after a countdown.")
+                        Text("Classic and voice-activated modes: advance after a countdown. Word tracking always turns the page when you finish it.")
                             .font(.system(size: 11))
                             .foregroundStyle(.secondary)
                     }
@@ -1514,6 +1532,7 @@ struct SettingsView: View {
         settings.notchWidth = NotchSettings.defaultWidth
         settings.textAreaHeight = NotchSettings.defaultHeight
         settings.speechLocale = NotchSettings.defaultLocale
+        settings.secondarySpeechLocale = "auto"
         settings.fontSizePreset = .lg
         settings.fontFamilyPreset = .sans
         settings.fontColorPreset = .white

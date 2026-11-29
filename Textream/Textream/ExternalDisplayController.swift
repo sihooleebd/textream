@@ -204,11 +204,15 @@ struct ExternalDisplayView: View {
         .animation(.easeInOut(duration: 0.5), value: isDone)
         .onChange(of: isDone) { _, done in
             if done {
-                if listeningMode == .wordTracking {
+                if listeningMode == .wordTracking && !hasNextPage {
                     speechRecognizer.stop()
                 }
-                if handlesAutoNextPage && hasNextPage && NotchSettings.shared.autoNextPage {
-                    startCountdown()
+                if handlesAutoNextPage && hasNextPage {
+                    if listeningMode == .wordTracking {
+                        speechRecognizer.shouldAdvancePage = true
+                    } else if NotchSettings.shared.autoNextPage {
+                        startCountdown()
+                    }
                 }
             } else {
                 cancelCountdown()

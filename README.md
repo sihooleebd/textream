@@ -28,6 +28,16 @@ Textream is a free, open-source teleprompter that guides you through your script
 
 Paste your script, hit play, and start speaking. When you're done, the overlay closes automatically.
 
+## This fork
+
+Adds Korean/English mixed-language tracking (phonetic alignment across 한/영), rehearsal mode with WPM and skip/misread reports, and `.textreamx` files that bundle a script with its slides.
+
+```bash
+brew install --cask sihooleebd/tap/textream
+```
+
+Apple Silicon, macOS 15+. The build is ad-hoc signed (not notarized); the cask clears the quarantine flag so it opens normally. Build it yourself with `Textream/build-local.sh` (Command Line Tools only, no Xcode).
+
 ## Download
 
 **[Download Textream from the App Store](https://apps.apple.com/app/textream/id6800061488)** for Mac, iPhone, and iPad.

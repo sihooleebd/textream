@@ -345,6 +345,12 @@ class NotchSettings {
         didSet { UserDefaults.standard.set(speechLocale, forKey: "speechLocale") }
     }
 
+    /// Extra language listened for alongside `speechLocale`: "auto" picks it
+    /// from the scripts in the text, "" disables it, otherwise a locale id.
+    var secondarySpeechLocale: String {
+        didSet { UserDefaults.standard.set(secondarySpeechLocale, forKey: "secondarySpeechLocale") }
+    }
+
     var fontSizePreset: FontSizePreset {
         didSet { UserDefaults.standard.set(fontSizePreset.rawValue, forKey: "fontSizePreset") }
     }
@@ -505,6 +511,7 @@ class NotchSettings {
         let preferredSpeechLocale = UserDefaults.standard.string(forKey: "speechLocale") ?? Self.defaultLocale
         self.speechLocale = SpeechLocaleSupport.closestSupportedLocale(to: preferredSpeechLocale)?.identifier
             ?? Self.defaultLocale
+        self.secondarySpeechLocale = UserDefaults.standard.string(forKey: "secondarySpeechLocale") ?? "auto"
         self.fontSizePreset = FontSizePreset(rawValue: UserDefaults.standard.string(forKey: "fontSizePreset") ?? "") ?? .lg
         self.fontFamilyPreset = FontFamilyPreset(rawValue: UserDefaults.standard.string(forKey: "fontFamilyPreset") ?? "") ?? .sans
         self.fontColorPreset = FontColorPreset(rawValue: UserDefaults.standard.string(forKey: "fontColorPreset") ?? "") ?? .white

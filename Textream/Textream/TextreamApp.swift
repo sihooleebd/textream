@@ -12,6 +12,7 @@ extension Notification.Name {
     static let openSettings = Notification.Name("openSettings")
     static let openAbout = Notification.Name("openAbout")
     static let startPrompter = Notification.Name("startPrompter")
+    static let startRehearsal = Notification.Name("startRehearsal")
 }
 
 class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
@@ -56,7 +57,7 @@ class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
 
         // Set window delegate to intercept close, disable tabs and fullscreen
         DispatchQueue.main.async {
-            for window in NSApp.windows where !(window is NSPanel) {
+            for window in NSApp.windows where window.isEditorWindow {
                 window.delegate = self
                 window.tabbingMode = .disallowed
                 window.collectionBehavior.remove(.fullScreenPrimary)
@@ -114,7 +115,7 @@ class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
         }
         if !flag {
             // Show existing window instead of letting SwiftUI create a duplicate
-            for window in NSApp.windows where !(window is NSPanel) {
+            for window in NSApp.windows where window.isEditorWindow {
                 window.makeKeyAndOrderFront(nil)
                 return false
             }
@@ -124,10 +125,10 @@ class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
 
     func application(_ application: NSApplication, open urls: [URL]) {
         for url in urls {
-            if url.pathExtension == "textream" {
+            if ["textream", TextreamService.scriptWithSlidesExtension].contains(url.pathExtension.lowercased()) {
                 TextreamService.shared.openFileAtURL(url)
                 // Show the main window for file opens
-                for window in NSApp.windows where !(window is NSPanel) {
+                for window in NSApp.windows where window.isEditorWindow {
                     window.makeKeyAndOrderFront(nil)
                 }
                 NSApp.activate(ignoringOtherApps: true)
@@ -152,7 +153,7 @@ struct TextreamApp: App {
         WindowGroup {
             ContentView()
                 .onOpenURL { url in
-                    if url.pathExtension == "textream" {
+                    if ["textream", TextreamService.scriptWithSlidesExtension].contains(url.pathExtension.lowercased()) {
                         TextreamService.shared.openFileAtURL(url)
                     } else {
                         TextreamService.shared.handleURL(url)
@@ -204,6 +205,16 @@ struct TextreamApp: App {
                     NotificationCenter.default.post(name: .startPrompter, object: nil)
                 }
                 .keyboardShortcut(.return, modifiers: .command)
+
+                Button("Rehearse") {
+                    NotificationCenter.default.post(name: .startRehearsal, object: nil)
+                }
+                .keyboardShortcut(.return, modifiers: [.command, .shift])
+
+                Button("Rehearsals…") {
+                    RehearsalsWindow.show()
+                }
+                .keyboardShortcut("r", modifiers: [.command, .shift])
             }
             CommandGroup(replacing: .windowArrangement) { }
             CommandGroup(replacing: .help) {

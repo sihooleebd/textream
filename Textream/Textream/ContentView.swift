@@ -322,6 +322,24 @@ Happy presenting! [wave]
                             Spacer()
 
                             Button {
+                                run(rehearsing: true)
+                            } label: {
+                                Image(systemName: "chart.xyaxis.line")
+                                    .font(.system(size: 15, weight: .semibold))
+                                    .foregroundStyle(.white)
+                                    .frame(width: 44, height: 44)
+                                    .background(Color.indigo)
+                                    .clipShape(Circle())
+                                    .shadow(color: .black.opacity(0.2), radius: 8, y: 4)
+                            }
+                            .buttonStyle(.plain)
+                            .help(canRehearse
+                                  ? "Rehearse — read through and get a pace, pause and accuracy report"
+                                  : "Rehearsal needs Word Tracking on macOS 26 or later")
+                            .disabled(!canRehearse)
+                            .opacity(canRehearse ? 1 : 0.4)
+
+                            Button {
                                 if isRecording {
                                     stopRecording()
                                 } else {
@@ -378,7 +396,7 @@ Happy presenting! [wave]
                     Image(systemName: "doc.text")
                         .font(.system(size: 28, weight: .light))
                         .foregroundStyle(Color.accentColor)
-                    Text("Drop PowerPoint (.pptx) file")
+                    Text("Drop a .pptx for notes, or a PDF of your slides")
                         .font(.system(size: 13, weight: .medium))
                         .foregroundStyle(.primary)
                     Text("For Keynote or Google Slides,\nexport as PPTX first.")
@@ -410,10 +428,21 @@ Happy presenting! [wave]
                             }
                             return
                         }
+                        if ext == "pdf" {
+                            DispatchQueue.main.async {
+                                if SlideDeck.shared.load(from: url) {
+                                    SlidesWindow.show(activate: true)
+                                } else {
+                                    dropAlertTitle = "Import Error"
+                                    dropError = "That PDF couldn't be opened."
+                                }
+                            }
+                            return
+                        }
                         guard ext == "pptx" else {
                             DispatchQueue.main.async {
                                 dropAlertTitle = "Import Error"
-                                dropError = "Unsupported file. Drop a PowerPoint (.pptx) file."
+                                dropError = "Unsupported file. Drop a PowerPoint (.pptx) file for notes, or a PDF of your slides."
                             }
                             return
                         }
@@ -571,6 +600,45 @@ Happy presenting! [wave]
                     }
                     .buttonStyle(.plain)
 
+                    Menu {
+                        if SlideDeck.shared.document == nil {
+                            Button("Add Slides (PDF)…") { SlideDeck.shared.choose() }
+                        } else {
+                            Button("Show Slides") { SlidesWindow.show(activate: true) }
+                            Button("Replace Slides…") { SlideDeck.shared.choose() }
+                            Divider()
+                            Button("Remove Slides", role: .destructive) { SlideDeck.shared.remove() }
+                        }
+                    } label: {
+                        HStack(spacing: 3) {
+                            Image(systemName: "rectangle.on.rectangle")
+                                .font(.system(size: 10, weight: .semibold))
+                            Text(SlideDeck.shared.document == nil
+                                 ? "Slides"
+                                 : "Slides · \(SlideDeck.shared.slideCount)")
+                                .font(.system(size: 11, weight: .medium))
+                        }
+                        .foregroundStyle(.secondary)
+                    }
+                    .menuStyle(.borderlessButton)
+                    .menuIndicator(.hidden)
+                    .fixedSize()
+                    .help("Slides that follow your reading — export your deck as PDF")
+
+                    Button {
+                        RehearsalsWindow.show()
+                    } label: {
+                        HStack(spacing: 3) {
+                            Image(systemName: "chart.xyaxis.line")
+                                .font(.system(size: 10, weight: .semibold))
+                            Text("Rehearsals")
+                                .font(.system(size: 11, weight: .medium))
+                        }
+                        .foregroundStyle(.secondary)
+                    }
+                    .buttonStyle(.plain)
+                    .help("Past rehearsals and their reports")
+
                     Button {
                         showSettings = true
                     } label: {
@@ -602,6 +670,11 @@ Happy presenting! [wave]
             guard !isRunning, !isRecording, hasAnyContent else { return }
             isTextFocused = false
             run()
+        }
+        .onReceive(NotificationCenter.default.publisher(for: .startRehearsal)) { _ in
+            guard canRehearse else { return }
+            isTextFocused = false
+            run(rehearsing: true)
         }
         .onReceive(NotificationCenter.default.publisher(for: .openSettings)) { _ in
             showSettings = true
@@ -647,7 +720,7 @@ Happy presenting! [wave]
             }
             if TextreamService.shared.launchedExternally {
                 DispatchQueue.main.async {
-                    for window in NSApp.windows where !(window is NSPanel) {
+                    for window in NSApp.windows where window.isEditorWindow {
                         window.orderOut(nil)
                     }
                 }
@@ -750,15 +823,39 @@ Happy presenting! [wave]
         }
     }
 
-    private func run() {
+    private var canRehearse: Bool {
+        guard #available(macOS 26.0, *) else { return false }
+        return !isRunning && !isRecording && hasAnyContent
+            && NotchSettings.shared.listeningMode == .wordTracking
+    }
+
+    private func run(rehearsing: Bool = false) {
         guard hasAnyContent else { return }
         // Resign text editor focus before hiding the window to avoid ViewBridge crashes
         isTextFocused = false
+        let recognizer = service.overlayController.speechRecognizer
         service.onOverlayDismissed = { [self] in
             isRunning = false
             service.readPages.removeAll()
             NSApp.activate(ignoringOtherApps: true)
-            NSApp.windows.first?.makeKeyAndOrderFront(nil)
+            NSApp.windows.first(where: \.isEditorWindow)?.makeKeyAndOrderFront(nil)
+            if let log = recognizer.endRehearsal() {
+                // ponytail: analysis runs on the main thread (~0.1–0.3 s for a
+                // 10-minute talk); move off-main if long talks stutter.
+                if log.hasSpeech {
+                    RehearsalsWindow.show(selecting: RehearsalStore.shared.save(log).id)
+                } else {
+                    RehearsalStore.shared.delete(log.id)
+                    RehearsalsWindow.show(notice: "Nothing was heard during that rehearsal. Check that Textream can use the microphone (System Settings → Privacy & Security → Microphone).")
+                }
+            }
+        }
+        if rehearsing {
+            recognizer.beginRehearsal(documentName: service.currentFileURL?.deletingPathExtension().lastPathComponent)
+        }
+        if SlideDeck.shared.document != nil {
+            SlideDeck.shared.offset = 0
+            SlidesWindow.show(activate: false)
         }
         service.readPages.removeAll()
         // If the current page is empty, find the first non-empty page
@@ -916,6 +1013,3 @@ struct AboutView: View {
     }
 }
 
-#Preview {
-    ContentView()
-}

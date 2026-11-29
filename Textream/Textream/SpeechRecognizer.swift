@@ -10,6 +10,7 @@ import Foundation
 import Speech
 import AVFoundation
 import CoreAudio
+import os
 
 private let waveformUpdatesPerSecond = 20.0
 private let speechCaptureBuffersPerSecond = 40.0
@@ -118,7 +119,7 @@ class SpeechRecognizer {
     private var recognitionTask: SFSpeechRecognitionTask?
     private var audioEngine = AVAudioEngine()
     private var sourceText: String = ""
-    private var normalizedSource: String = ""
+    private var sourceCharacters: [Character] = []
     private var annotationRanges: [Range<Int>] = []
     private var voiceActivityDetector = VoiceActivityDetector()
     private var matchStartOffset: Int = 0  // char offset to start matching from
@@ -132,42 +133,58 @@ class SpeechRecognizer {
     private var suppressConfigChange: Bool = false
     private var requestLock = NSLock()
     private var preemptiveRestartTimer: Timer?
-    /// Sliding window of recent match positions for confidence gating.
-    /// We require 2-of-3 recent results to agree before committing a forward jump.
-    private var recentMatchPositions: [Int] = []
-    /// Transcript prefix to ignore when matching — set on jumps so the task
-    /// can keep running instead of being restarted (a restart loses the words
-    /// the user re-speaks right after the jump). Stored as the prefix string,
-    /// not a char count: partial results revise earlier text, and trimming by
-    /// the surviving common prefix avoids swallowing post-jump speech when
-    /// the pre-jump portion changes length. Cleared whenever a new
-    /// recognition task starts a fresh transcript.
-    private var spokenAnchorPrefix: String = ""
+    /// Cross-script phonetic tracker: aligns live transcripts (in any of the
+    /// listened languages) against the script and only moves forward.
+    private var tracker = PhoneticTracker()
+    /// On-device multi-language transcription (macOS 26+), type-erased so the
+    /// class still deploys to macOS 15. `transcriptionFeed` is read from the
+    /// audio thread under `requestLock`.
+    private var transcription: AnyObject?
+    private var transcriptionFeed: ((AVAudioPCMBuffer) -> Void)?
+    /// A session built asynchronously and waiting for beginRecognition().
+    private var preparedTranscription: AnyObject?
+    /// Merges the per-language transcripts word by word.
+    private var merger = TranscriptMerger()
+    /// Uptime when the current analyzer session's audio began (word times
+    /// are relative to it).
+    private var transcriptionClock: TimeInterval = 0
+    /// Set while rehearsing; collects every recognized word.
+    private var rehearsal: RehearsalLog?
+    private var rehearsalClock: TimeInterval = 0
+    /// Records the microphone while rehearsing; used from the audio thread
+    /// under `requestLock`.
+    private var audioRecorder: RehearsalAudioRecorder?
+    var isRehearsing: Bool { rehearsal != nil }
     /// Results computed before a jump can be delivered after it; matching
     /// ignores results for a short window so pre-jump speech isn't matched
     /// against the text at the new offset.
     private var lastJumpAt: Date = .distantPast
+    /// When a voice was last heard, and when the current page began (uptime).
+    private var lastVoiceAt: TimeInterval = 0
+    private var pageStartedAt: TimeInterval = 0
 
     /// Update the source text while preserving the current recognized char count.
     /// Used by Director Mode to live-edit unread text without resetting read progress.
     func updateText(_ text: String, preservingCharCount: Int) {
-        let words = splitTextIntoWords(text)
-        let collapsed = words.joined(separator: " ")
-        sourceText = collapsed
-        normalizedSource = Self.normalize(collapsed)
-        annotationRanges = SpeechTextAlignment.annotationRanges(in: collapsed)
-        recognizedCharCount = min(preservingCharCount, collapsed.count)
+        loadSource(text)
+        recognizedCharCount = min(preservingCharCount, sourceText.count)
         recognizedCharCount = advancePastAnnotations(from: recognizedCharCount)
         matchStartOffset = recognizedCharCount
-        recentMatchPositions = []
+        tracker.jump(toCharOffset: recognizedCharCount)
+    }
+
+    private func loadSource(_ text: String) {
+        let collapsed = splitTextIntoWords(text).joined(separator: " ")
+        sourceText = collapsed
+        sourceCharacters = Array(collapsed)
+        annotationRanges = SpeechTextAlignment.annotationRanges(in: collapsed)
+        tracker = PhoneticTracker(text: collapsed)
     }
 
     /// Jump highlight to a specific char offset (e.g. when user taps a word).
-    /// Nearby jumps keep the recognition task alive and anchor matching past
-    /// the already-spoken transcript, so tracking resumes on the first
-    /// re-spoken word. Far jumps restart the task instead: contextualStrings
-    /// are built for the section being read, and after a page-scale jump
-    /// stale hints hurt recognition more than the task warm-up costs.
+    /// The phonetic tracker re-anchors at the new offset, so recognition keeps
+    /// running and tracking resumes on the first re-spoken word. The legacy
+    /// engine restarts on far jumps to refresh its contextualStrings.
     /// retryCount is deliberately not touched here — resetting it on every
     /// tap would let a user keep a failing availability-retry loop alive
     /// forever.
@@ -177,31 +194,44 @@ class SpeechRecognizer {
         let distance = abs(targetOffset - recognizedCharCount)
         recognizedCharCount = targetOffset
         matchStartOffset = targetOffset
-        recentMatchPositions = []
-        if isListening && (distance > 500 || !audioEngine.isRunning) {
-            // Far jump, or the engine died without a config-change callback —
-            // fall back to a full restart (also refreshes contextualStrings).
-            restartRecognition(resetRetryCount: false)
-            return
-        }
-        spokenAnchorPrefix = lastSpokenText
+        tracker.jump(toCharOffset: targetOffset)
         lastJumpAt = Date()
+        if isListening && (!audioEngine.isRunning || (transcription == nil && distance > 500)) {
+            restartRecognition(resetRetryCount: false)
+        }
+    }
+
+    /// True when a new page can be loaded without restarting the microphone.
+    var canSwitchPagesInPlace: Bool {
+        isListening && transcription != nil && NotchSettings.shared.listeningMode == .wordTracking
     }
 
     func start(with text: String) {
+        pageStartedAt = ProcessInfo.processInfo.systemUptime
+        if canSwitchPagesInPlace {
+            // Keep listening across pages: restarting the recognizer would
+            // drop the first words of the new page.
+            // Words mid-sentence at the turn belong to the old page.
+            recordRehearsal(merger.startOver())
+            rehearsal?.pages.append(RehearsalLog.Page(text: text))
+            lastSpokenText = ""
+            loadSource(text)
+            recognizedCharCount = advancePastAnnotations(from: 0)
+            matchStartOffset = recognizedCharCount
+            tracker.jump(toCharOffset: recognizedCharCount)
+            return
+        }
         // Clean up any previous session immediately so pending restarts
         // and stale taps are removed before the async auth callback fires.
         cleanupRecognition()
+        flushRehearsalWords()
+        rehearsal?.pages.append(RehearsalLog.Page(text: text))
 
-        let words = splitTextIntoWords(text)
-        let collapsed = words.joined(separator: " ")
-        sourceText = collapsed
-        normalizedSource = Self.normalize(collapsed)
-        annotationRanges = SpeechTextAlignment.annotationRanges(in: collapsed)
+        loadSource(text)
         recognizedCharCount = advancePastAnnotations(from: 0)
         matchStartOffset = recognizedCharCount
+        tracker.jump(toCharOffset: recognizedCharCount)
         retryCount = 0
-        recentMatchPositions = []
         error = nil
         sessionGeneration &+= 1
         shouldListen = true
@@ -240,12 +270,35 @@ class SpeechRecognizer {
 
     private func beginAfterMicrophoneAccess(for generation: Int) {
         guard shouldListen, sessionGeneration == generation else { return }
-        if NotchSettings.shared.listeningMode == .wordTracking {
-            requestSpeechAuthAndBegin(for: generation)
-        } else {
+        guard NotchSettings.shared.listeningMode == .wordTracking else {
             beginRecognition()
+            return
         }
+        // Prefer on-device SpeechAnalyzer: it runs several languages at once,
+        // has no one-minute task limit, and needs no speech authorization.
+        if #available(macOS 26.0, *), SpeechTranscriber.isAvailable {
+            Task { [weak self] in
+                let locales = await MultilingualTranscription.locales(
+                    primary: NotchSettings.shared.speechLocale,
+                    secondary: NotchSettings.shared.secondarySpeechLocale,
+                    script: self?.sourceText ?? ""
+                )
+                guard let self, self.shouldListen, self.sessionGeneration == generation else { return }
+                if locales.isEmpty {
+                    self.analyzerLocales = nil
+                    self.requestSpeechAuthAndBegin(for: generation)
+                } else {
+                    self.analyzerLocales = locales
+                    self.beginRecognition()
+                }
+            }
+            return
+        }
+        requestSpeechAuthAndBegin(for: generation)
     }
+
+    /// Languages for the on-device analyzer; nil means use SFSpeechRecognizer.
+    private var analyzerLocales: [Locale]?
 
     private func requestSpeechAuthAndBegin(for generation: Int) {
         SFSpeechRecognizer.requestAuthorization { [weak self] status in
@@ -301,7 +354,6 @@ class SpeechRecognizer {
         sourceText = ""
         annotationRanges = []
         retryCount = maxRetries
-        recentMatchPositions = []
         cleanupRecognition()
     }
 
@@ -311,7 +363,7 @@ class SpeechRecognizer {
         retryCount = 0
         recognizedCharCount = advancePastAnnotations(from: recognizedCharCount)
         matchStartOffset = recognizedCharCount
-        recentMatchPositions = []
+        tracker.jump(toCharOffset: recognizedCharCount)
         shouldDismiss = false
         error = nil
         sessionGeneration &+= 1
@@ -336,9 +388,14 @@ class SpeechRecognizer {
         requestLock.lock()
         recognitionRequest?.endAudio()
         recognitionRequest = nil
+        transcriptionFeed = nil
         requestLock.unlock()
         recognitionTask?.cancel()
         recognitionTask = nil
+        if #available(macOS 26.0, *) {
+            (transcription as? MultilingualTranscription)?.stop()
+        }
+        transcription = nil
     }
 
     private func cleanupAudioEngine() {
@@ -382,19 +439,31 @@ class SpeechRecognizer {
         }
         let expectedSessionGeneration = sessionGeneration
         let requiresSpeechRecognition = NotchSettings.shared.listeningMode == .wordTracking
+        let prepared = preparedTranscription
+        preparedTranscription = nil
         // Ensure clean state
         cleanupRecognition()
         guard shouldListen, sessionGeneration == expectedSessionGeneration else {
+            if #available(macOS 26.0, *) { (prepared as? MultilingualTranscription)?.stop() }
             isListening = false
             isStarting = false
             return
         }
         isListening = false
         isStarting = true
-        // New session = fresh transcript (see restartTask for why
-        // lastSpokenText must be cleared alongside the anchor)
-        spokenAnchorPrefix = ""
-        lastSpokenText = ""
+        // New session = fresh transcripts
+        resetTranscripts()
+
+        // The on-device analyzer is built asynchronously (model assets,
+        // audio format); come back here once it is ready.
+        var analyzerSession: AnyObject?
+        if requiresSpeechRecognition, #available(macOS 26.0, *), let locales = analyzerLocales {
+            guard let session = prepared as? MultilingualTranscription else {
+                prepareTranscription(locales: locales, generation: expectedSessionGeneration)
+                return
+            }
+            analyzerSession = session
+        }
 
         // Create a fresh engine so it picks up the current hardware format.
         // AVAudioEngine caches the device format internally and reset() alone
@@ -431,7 +500,18 @@ class SpeechRecognizer {
             }
         }
 
-        if requiresSpeechRecognition {
+        if let analyzerSession {
+            speechRecognizer = nil
+            recognitionRequest = nil
+            transcription = analyzerSession
+            transcriptionClock = ProcessInfo.processInfo.systemUptime
+            rehearsal?.listeningStarts.append(transcriptionClock - rehearsalClock)
+            if #available(macOS 26.0, *), let session = analyzerSession as? MultilingualTranscription {
+                requestLock.lock()
+                transcriptionFeed = { session.append($0) }
+                requestLock.unlock()
+            }
+        } else if requiresSpeechRecognition {
             speechRecognizer = SFSpeechRecognizer(locale: Locale(identifier: NotchSettings.shared.speechLocale))
             guard let speechRecognizer else {
                 // nil means the locale isn't supported for speech recognition —
@@ -560,7 +640,7 @@ class SpeechRecognizer {
                               self.recognitionGeneration == currentRecognitionGeneration else { return }
                         self.retryCount = 0 // Reset on success
                         self.lastSpokenText = spoken
-                        self.matchCharacters(spoken: spoken)
+                        self.advanceTracking(transcript: spoken)
                     }
                 }
                 if let error {
@@ -604,6 +684,32 @@ class SpeechRecognizer {
             }
         }
 
+        if #available(macOS 26.0, *), let session = transcription as? MultilingualTranscription {
+            recognitionGeneration &+= 1
+            let currentRecognitionGeneration = recognitionGeneration
+            let currentGeneration = sessionGeneration
+            let isCurrent = { [weak self] in
+                self?.sessionGeneration == currentGeneration
+                    && self?.recognitionGeneration == currentRecognitionGeneration
+            }
+            session.start(
+                onResult: { [weak self] stream, words, isFinal in
+                    guard let self, isCurrent() else { return }
+                    self.retryCount = 0
+                    self.handleTranscription(stream: stream, words: words, isFinal: isFinal)
+                },
+                onError: { [weak self] error in
+                    guard let self, isCurrent(), self.shouldListen, !self.shouldDismiss else { return }
+                    if self.retryCount < self.maxRetries {
+                        self.retryCount += 1
+                        self.scheduleBeginRecognition(after: min(Double(self.retryCount) * 0.5, 1.5))
+                    } else {
+                        self.failListening("Speech recognition stopped: \(error.localizedDescription)")
+                    }
+                }
+            )
+        }
+
         do {
             audioEngine.prepare()
             try audioEngine.start()
@@ -614,7 +720,7 @@ class SpeechRecognizer {
             error = nil
             isStarting = false
             isListening = true
-            if requiresSpeechRecognition {
+            if requiresSpeechRecognition && transcription == nil {
                 startPreemptiveTimer()
             }
         } catch {
@@ -650,12 +756,37 @@ class SpeechRecognizer {
         if audioLevels.count > 30 {
             audioLevels.removeFirst()
         }
-        voiceActivityDetector.process(level: level, at: ProcessInfo.processInfo.systemUptime)
+        let now = ProcessInfo.processInfo.systemUptime
+        voiceActivityDetector.process(level: level, at: now)
+        if isSpeaking {
+            lastVoiceAt = now
+            if rehearsal != nil { rehearsal?.voiceActivity.append(now - rehearsalClock) }
+        }
+        finishPageIfReaderStopped(now)
+    }
+
+    /// Short final words ("Thank you all.", "네.") can be too faint to match.
+    /// Once only the last word or two remain and the reader has gone quiet,
+    /// the page is finished.
+    private func finishPageIfReaderStopped(_ now: TimeInterval) {
+        guard isListening,
+              NotchSettings.shared.listeningMode == .wordTracking,
+              recognizedCharCount < sourceText.count,
+              tracker.nextPhone > 0,
+              lastVoiceAt > pageStartedAt,
+              now - lastVoiceAt > 1.2,
+              tracker.remainingPhones <= min(10, tracker.phoneCount / 3) else { return }
+        recognizedCharCount = sourceText.count
     }
 
     private func appendBufferToRequest(_ buffer: AVAudioPCMBuffer) {
         requestLock.lock()
-        recognitionRequest?.append(buffer)
+        audioRecorder?.write(buffer)
+        if let transcriptionFeed {
+            transcriptionFeed(buffer)
+        } else {
+            recognitionRequest?.append(buffer)
+        }
         requestLock.unlock()
     }
 
@@ -674,13 +805,7 @@ class SpeechRecognizer {
         let currentRecognitionGeneration = recognitionGeneration
         // Update match offset before restarting
         matchStartOffset = recognizedCharCount
-        recentMatchPositions = []
-        // New task = fresh transcript. lastSpokenText must be cleared too:
-        // a jump taken before the first new result would otherwise anchor on
-        // the old task's transcript and trim away everything the new task
-        // ever produces.
-        spokenAnchorPrefix = ""
-        lastSpokenText = ""
+        resetTranscripts()
 
         // Cancel any pending restart to avoid stale beginRecognition clobbering this session
         pendingRestart?.cancel()
@@ -741,7 +866,7 @@ class SpeechRecognizer {
                           self.recognitionGeneration == currentRecognitionGeneration else { return }
                     self.retryCount = 0
                     self.lastSpokenText = spoken
-                    self.matchCharacters(spoken: spoken)
+                    self.advanceTracking(transcript: spoken)
                 }
             }
             if let error {
@@ -796,72 +921,129 @@ class SpeechRecognizer {
         preemptiveRestartTimer = nil
     }
 
-    // MARK: - Fuzzy character-level matching
+    // MARK: - Phonetic tracking
 
-    private func matchCharacters(spoken fullSpoken: String) {
+    private func resetTranscripts() {
+        flushRehearsalWords()
+        merger = TranscriptMerger()
+        lastSpokenText = ""
+    }
+
+    /// One analyzer result for language `stream`. The languages are merged
+    /// word by word; the teleprompter shows and tracks the merged words.
+    private func handleTranscription(stream: Int, words: [TimedWord], isFinal: Bool) {
+        let kept = merger.update(stream: stream, words: words, isFinal: isFinal)
+        if isFinal { recordRehearsal(kept) }
+        let recent = merger.merged(since: merger.latestTime - 30)
+        let transcript = recent.map(\.text).joined(separator: " ")
+        lastSpokenText = transcript
+        advanceTracking(transcript: transcript)
+    }
+
+    // MARK: - Rehearsal
+
+    func beginRehearsal(documentName: String? = nil) {
+        rehearsalClock = ProcessInfo.processInfo.systemUptime
+        rehearsal = RehearsalLog()
+        rehearsal?.documentName = documentName
+        let recorder = RehearsalAudioRecorder(
+            url: RehearsalStore.shared.audioURL(for: rehearsal!.id),
+            startUptime: rehearsalClock
+        )
+        requestLock.lock()
+        audioRecorder = recorder
+        requestLock.unlock()
+        rehearsalLogger.notice("Rehearsal started")
+    }
+
+    /// Ends the rehearsal and returns what was captured.
+    func endRehearsal() -> RehearsalLog? {
+        flushRehearsalWords()
+        requestLock.lock()
+        audioRecorder?.finish()
+        audioRecorder = nil
+        requestLock.unlock()
+        defer { rehearsal = nil }
+        rehearsal?.duration = ProcessInfo.processInfo.systemUptime - rehearsalClock
+        if let log = rehearsal {
+            let words = log.pages.reduce(0) { $0 + $1.words.count }
+            rehearsalLogger.notice("Rehearsal ended: \(log.pages.count) pages, \(words) words, \(Int(log.duration))s, analyzer \(self.analyzerLocales != nil)")
+        }
+        return rehearsal
+    }
+
+    private func recordRehearsal(_ words: [TimedWord]) {
+        guard let count = rehearsal?.pages.count, count > 0, !words.isEmpty else { return }
+        let offset = transcriptionClock - rehearsalClock
+        rehearsal!.pages[count - 1].words += words.map {
+            var word = $0
+            word.start += offset
+            word.end += offset
+            return word
+        }
+    }
+
+    /// Words still volatile when listening stops would otherwise be lost.
+    private func flushRehearsalWords() {
+        recordRehearsal(merger.pendingWords)
+        merger.clearPending()
+    }
+
+    @discardableResult
+    private func advanceTracking(transcript: String) -> Bool {
         // Results computed before a jump can be delivered just after it —
         // don't match pre-jump speech against the text at the new offset.
-        guard Date().timeIntervalSince(lastJumpAt) > 0.3 else { return }
+        guard Date().timeIntervalSince(lastJumpAt) > 0.3,
+              let offset = tracker.advance(transcript: transcript) else { return false }
+        let candidate = skipToNextWord(from: offset)
+        guard candidate > recognizedCharCount else { return false }
+        recognizedCharCount = candidate
+        return true
+    }
 
-        // Ignore transcript from before the most recent jump. Trim by the
-        // common prefix that survived the recognizer's revisions, but never
-        // less than the anchor length minus a small slack — a revision very
-        // early in the transcript would otherwise leak the whole pre-jump
-        // transcript back into matching.
-        var spoken = fullSpoken
-        if !spokenAnchorPrefix.isEmpty {
-            let common = zip(spokenAnchorPrefix, fullSpoken).prefix(while: { $0 == $1 }).count
-            let trimLen = min(fullSpoken.count, max(common, spokenAnchorPrefix.count - 24))
-            spoken = String(fullSpoken.dropFirst(trimLen))
-        }
-        guard !spoken.isEmpty else { return }
-
-        // Strategy 1: character-level fuzzy match from the start offset
-        let charResult = charLevelMatch(spoken: spoken)
-
-        // Strategy 2: word-level match (handles STT word substitutions)
-        let wordResult = wordLevelMatch(spoken: spoken)
-
-        // Combine the two strategies. When they agree, average; when they
-        // disagree, prefer the further (word-level) match so fast reading can
-        // catch up instead of being dragged back by the brittle character scan.
-        let best = SpeechTextAlignment.bestOffset(characterResult: charResult, wordResult: wordResult)
-
-        let rawCandidate = min(matchStartOffset + best, sourceText.count)
-        let candidate = advancePastAnnotations(from: rawCandidate)
-        guard candidate > recognizedCharCount else { return }
-
-        // Confidence gating: require 2-of-3 recent results to agree on
-        // forward movement to avoid single-result false-positive jumps.
-        recentMatchPositions.append(candidate)
-        if recentMatchPositions.count > 3 {
-            recentMatchPositions.removeFirst()
-        }
-
-        // Check if at least 2 of the recent positions agree (within tolerance)
-        let agreementThreshold = 10 // characters
-        var confirmed = false
-        if recentMatchPositions.count >= 2 {
-            var agreeCount = 0
-            for pos in recentMatchPositions {
-                if abs(pos - candidate) <= agreementThreshold {
-                    agreeCount += 1
-                }
+    /// Moves past trailing punctuation, spaces and [cues] so a finished
+    /// sentence (and page) counts as fully read.
+    private func skipToNextWord(from offset: Int) -> Int {
+        var current = offset
+        while current < sourceCharacters.count {
+            if let range = annotationRanges.first(where: { $0.lowerBound == current }) {
+                current = range.upperBound
+                continue
             }
-            confirmed = agreeCount >= 2
+            let c = sourceCharacters[current]
+            if c.isLetter || c.isNumber { break }
+            current += 1
         }
+        return current
+    }
 
-        // Small forward movements (< 1 word length) are always allowed
-        // to keep the highlight responsive for normal reading
-        if SpeechTextAlignment.shouldCommit(
-            characterResult: charResult,
-            wordResult: wordResult,
-            current: recognizedCharCount,
-            rawCandidate: rawCandidate,
-            candidate: candidate,
-            confirmed: confirmed
-        ) {
-            recognizedCharCount = candidate
+    @available(macOS 26.0, *)
+    private func prepareTranscription(locales: [Locale], generation: Int) {
+        // Bias recognition toward the script's English terms — the words a
+        // Korean model is most likely to mangle.
+        let terms = Set(sourceText.split(separator: " ").map {
+            String($0).filter { $0.isASCII && $0.isLetter }
+        }.filter { $0.count >= 4 })
+        Task { [weak self] in
+            do {
+                let session = try await MultilingualTranscription.make(
+                    locales: locales,
+                    contextualStrings: Array(terms.prefix(100))
+                )
+                guard let self, self.shouldListen, self.sessionGeneration == generation else {
+                    session.stop()
+                    return
+                }
+                (self.preparedTranscription as? MultilingualTranscription)?.stop()
+                self.preparedTranscription = session
+                self.beginRecognition()
+            } catch {
+                // Assets unavailable (offline first run, etc.): use the
+                // classic recognizer instead of going deaf.
+                guard let self, self.shouldListen, self.sessionGeneration == generation else { return }
+                self.analyzerLocales = nil
+                self.requestSpeechAuthAndBegin(for: generation)
+            }
         }
     }
 
@@ -871,249 +1053,5 @@ class SpeechRecognizer {
             ranges: annotationRanges,
             from: offset
         )
-    }
-
-    private func charLevelMatch(spoken: String) -> Int {
-        let remainingSource = String(sourceText.dropFirst(matchStartOffset))
-        // Use Character arrays (not unicodeScalars) so counts match sourceText.count
-        let src = Array(remainingSource.lowercased())
-        let spk = Array(Self.normalize(spoken))
-
-        var si = 0
-        var ri = 0
-        var lastGoodOrigIndex = 0
-
-        while si < src.count && ri < spk.count {
-            let sc = src[si]
-            let rc = spk[ri]
-
-            if sc == "[",
-               let closingIndex = src[si...].firstIndex(of: "]") {
-                si = closingIndex + 1
-                lastGoodOrigIndex = si
-                continue
-            }
-
-            // Skip non-alphanumeric in source
-            if !sc.isLetter && !sc.isNumber {
-                si += 1
-                continue
-            }
-            // Skip non-alphanumeric in spoken
-            if !rc.isLetter && !rc.isNumber {
-                ri += 1
-                continue
-            }
-
-            if sc == rc {
-                si += 1
-                ri += 1
-                lastGoodOrigIndex = si
-            } else {
-                // Try to re-sync: look ahead in both strings
-                var found = false
-
-                // Skip up to 5 chars in spoken (STT inserted extra chars, or
-                // fast reading outran the scan)
-                let maxSkipR = min(5, spk.count - ri - 1)
-                if maxSkipR >= 1 {
-                    for skipR in 1...maxSkipR {
-                        let nextRI = ri + skipR
-                        if nextRI < spk.count && spk[nextRI] == sc {
-                            ri = nextRI
-                            found = true
-                            break
-                        }
-                    }
-                }
-                if found { continue }
-
-                // Skip up to 5 chars in source (STT missed some chars, or
-                // fast reading outran the scan)
-                let maxSkipS = min(5, src.count - si - 1)
-                if maxSkipS >= 1 {
-                    for skipS in 1...maxSkipS {
-                        let nextSI = si + skipS
-                        if nextSI < src.count && src[nextSI] == rc {
-                            si = nextSI
-                            found = true
-                            break
-                        }
-                    }
-                }
-                if found { continue }
-
-                // No resync found — advance spoken pointer only.
-                // Do NOT advance lastGoodOrigIndex; this is a genuine mismatch,
-                // not a confirmed match position.
-                ri += 1
-            }
-        }
-
-        while si < src.count {
-            if src[si] == "[",
-               let closingIndex = src[si...].firstIndex(of: "]") {
-                si = closingIndex + 1
-                lastGoodOrigIndex = si
-            } else if !src[si].isLetter && !src[si].isNumber {
-                si += 1
-                lastGoodOrigIndex = si
-            } else {
-                break
-            }
-        }
-
-        return lastGoodOrigIndex
-    }
-
-    private static func isAnnotationWord(_ word: String) -> Bool {
-        if word.hasPrefix("[") && word.hasSuffix("]") { return true }
-        let stripped = word.filter { $0.isLetter || $0.isNumber }
-        return stripped.isEmpty
-    }
-
-    private func wordLevelMatch(spoken: String) -> Int {
-        let remainingSource = String(sourceText.dropFirst(matchStartOffset))
-        let sourceWords = remainingSource.split(separator: " ").map { String($0) }
-        let spokenWords = splitTextIntoWords(spoken.lowercased())
-
-        var si = 0 // source word index
-        var ri = 0 // spoken word index
-        var matchedCharCount = 0
-        var isInsideAnnotation = false
-
-        while si < sourceWords.count && ri < spokenWords.count {
-            // Auto-skip annotation words in source (brackets, emoji)
-            let beginsAnnotation = sourceWords[si].hasPrefix("[")
-                && sourceWords[si...].contains(where: { $0.contains("]") })
-            let skipsAnnotation = isInsideAnnotation || beginsAnnotation || Self.isAnnotationWord(sourceWords[si])
-            if skipsAnnotation {
-                if beginsAnnotation {
-                    isInsideAnnotation = true
-                }
-                if sourceWords[si].contains("]") {
-                    isInsideAnnotation = false
-                }
-                matchedCharCount += sourceWords[si].count
-                if si < sourceWords.count - 1 { matchedCharCount += 1 }
-                si += 1
-                continue
-            }
-
-            let srcWord = sourceWords[si].lowercased()
-                .filter { $0.isLetter || $0.isNumber }
-            let spkWord = spokenWords[ri]
-                .filter { $0.isLetter || $0.isNumber }
-
-            if srcWord == spkWord || isFuzzyMatch(srcWord, spkWord) {
-                // Count original chars including trailing punctuation
-                matchedCharCount += sourceWords[si].count
-                si += 1
-                ri += 1
-                // Add space separator only if there's a following word
-                if si < sourceWords.count {
-                    matchedCharCount += 1
-                }
-            } else {
-                // Try skipping up to 5 spoken words (STT hallucinated words,
-                // or fast reading produced a burst)
-                var foundSpk = false
-                let maxSpkSkip = min(5, spokenWords.count - ri - 1)
-                for skip in 1...max(1, maxSpkSkip) where skip <= maxSpkSkip {
-                    let nextSpk = spokenWords[ri + skip].filter { $0.isLetter || $0.isNumber }
-                    if srcWord == nextSpk || isFuzzyMatch(srcWord, nextSpk) {
-                        ri += skip
-                        foundSpk = true
-                        break
-                    }
-                }
-                if foundSpk { continue }
-
-                // Try skipping up to 5 source words (user read fast, STT missed words)
-                var foundSrc = false
-                let maxSrcSkip = min(5, sourceWords.count - si - 1)
-                for skip in 1...max(1, maxSrcSkip) where skip <= maxSrcSkip {
-                    let nextSrc = sourceWords[si + skip].lowercased().filter { $0.isLetter || $0.isNumber }
-                    if nextSrc == spkWord || isFuzzyMatch(nextSrc, spkWord) {
-                        // Add all skipped source words' char counts
-                        for s in 0..<skip {
-                            matchedCharCount += sourceWords[si + s].count + 1
-                        }
-                        si += skip
-                        foundSrc = true
-                        break
-                    }
-                }
-                if foundSrc { continue }
-
-                // Try treating current source word as punctuation-only and skip it
-                if srcWord.isEmpty {
-                    matchedCharCount += sourceWords[si].count
-                    if si < sourceWords.count - 1 { matchedCharCount += 1 }
-                    si += 1
-                    continue
-                }
-                // No match, advance spoken
-                ri += 1
-            }
-        }
-
-        // Auto-skip trailing annotation words at end of source
-        while si < sourceWords.count {
-            let beginsAnnotation = sourceWords[si].hasPrefix("[")
-                && sourceWords[si...].contains(where: { $0.contains("]") })
-            let skipsAnnotation = isInsideAnnotation || beginsAnnotation || Self.isAnnotationWord(sourceWords[si])
-            guard skipsAnnotation else { break }
-            if beginsAnnotation {
-                isInsideAnnotation = true
-            }
-            if sourceWords[si].contains("]") {
-                isInsideAnnotation = false
-            }
-            matchedCharCount += sourceWords[si].count
-            if si < sourceWords.count - 1 { matchedCharCount += 1 }
-            si += 1
-        }
-
-        return matchedCharCount
-    }
-
-    private func isFuzzyMatch(_ a: String, _ b: String) -> Bool {
-        if a.isEmpty || b.isEmpty { return false }
-        // Exact match
-        if a == b { return true }
-        let shorter = min(a.count, b.count)
-        // Prefix match — only for words with at least 3 chars to avoid
-        // false positives like "or" matching "organization"
-        if shorter >= 3 && (a.hasPrefix(b) || b.hasPrefix(a)) { return true }
-        // Shared prefix >= 60% of shorter word (min 3 chars shared)
-        let shared = zip(a, b).prefix(while: { $0 == $1 }).count
-        if shorter >= 3 && shared >= max(3, shorter * 3 / 5) { return true }
-        // Edit distance tolerance — stricter for very short words
-        let dist = editDistance(a, b)
-        if shorter <= 2 { return false } // 2-char words must be exact
-        if shorter <= 4 { return dist <= 1 }
-        if shorter <= 8 { return dist <= 2 }
-        return dist <= max(a.count, b.count) / 3
-    }
-
-    private func editDistance(_ a: String, _ b: String) -> Int {
-        let a = Array(a), b = Array(b)
-        var dp = Array(0...b.count)
-        for i in 1...a.count {
-            var prev = dp[0]
-            dp[0] = i
-            for j in 1...b.count {
-                let temp = dp[j]
-                dp[j] = a[i-1] == b[j-1] ? prev : min(prev, dp[j], dp[j-1]) + 1
-                prev = temp
-            }
-        }
-        return dp[b.count]
-    }
-
-    private static func normalize(_ text: String) -> String {
-        text.lowercased()
-            .filter { $0.isLetter || $0.isNumber || $0.isWhitespace }
     }
 }
